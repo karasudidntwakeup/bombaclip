@@ -1,13 +1,22 @@
 [versions]
 agp = "8.7.3"
 kotlin = "2.0.21"
-coreKtx = "1.13.1"
+core = "1.13.1"
 appcompat = "1.7.0"
 material = "1.12.0"
 shizuku = "13.1.5"
 
 [libraries]
-androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+mockwebserver = "com.squareup.okhttp3:mockwebserver:4.12.0"
+json = "org.json:json:20240303"
+okhttp = "com.squareup.okhttp3:okhttp:4.12.0"
+lifecycle-runtime = "androidx.lifecycle:lifecycle-runtime-ktx:2.8.7"
+lifecycle-viewmodel = "androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7"
+junit = "junit:junit:4.13.2"
+androidx-test = "androidx.test.ext:junit:1.2.1"
+androidx-runner = "androidx.test:runner:1.6.2"
+
+androidx-core = { group = "androidx.core", name = "core-ktx", version.ref = "core" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
 androidx-material = { group = "com.google.android.material", name = "material", version.ref = "material" }
 shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }

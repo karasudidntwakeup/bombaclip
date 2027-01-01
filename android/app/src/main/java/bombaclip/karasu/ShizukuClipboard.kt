@@ -1,46 +1,61 @@
 package bombaclip.karasu
 
 import android.content.ClipData
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Parcel
+import android.os.Process
+import android.util.Log
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
 import rikka.shizuku.SystemServiceHelper
 
 object ShizukuClipboard {
+    data class Status(val uid: Int, val granted: Boolean)
 
-    private const val GET_PRIMARY_CLIP = 4
+    // Call on a worker. Even a live Binder may disappear between any two calls.
+    fun status(): Status? = try {
+        if (!Shizuku.pingBinder() || Shizuku.isPreV11()) null
+        else Status(Shizuku.getUid(), Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED)
+    } catch (_: RuntimeException) {
+        null
+    }
 
-    /** Reads the phone clipboard through Shizuku. The server must run as the
-     *  shell user (uid 2000): Android 15+ denies background reads for the app
-     *  itself, and only com.android.shell is allowed to read in the background. */
+    // Before Q the normal clipboard listener can operate in the background.
+    // IClipboard added setPrimaryClipAsPackage in S and attribution/device in U.
+    fun transaction(sdk: Int) = when (sdk) {
+        29, 30 -> 3
+        in 31..36 -> 4
+        else -> null
+    }
+
     fun read(): String? {
-        if (!Shizuku.pingBinder()) return null
+        val sdk = Build.VERSION.SDK_INT
+        val code = transaction(sdk) ?: return null
+        if (status()?.granted != true) return null
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
         return try {
-            val binder = ShizukuBinderWrapper(
-                SystemServiceHelper.getSystemService("clipboard")
-            )
-            val data = Parcel.obtain()
-            val reply = Parcel.obtain()
-            try {
-                data.writeInterfaceToken("android.content.IClipboard")
-                data.writeString("com.android.shell")
-                data.writeString(null)
-                data.writeInt(0)
-                data.writeInt(0)
-                if (!binder.transact(GET_PRIMARY_CLIP, data, reply, 0)) return null
-                reply.readException()
-                val clip = reply.readTypedObject(ClipData.CREATOR) ?: return null
-                // URI/image clips turn into garbage via coerceToText and would
-                // cause a copy loop, so mirror text clips only.
-                val item = clip.getItemAt(0)
-                if (item.uri != null) return null
-                item.coerceToText(null)?.toString()
-            } finally {
-                data.recycle()
-                reply.recycle()
-            }
-        } catch (_: Exception) {
+            val service = SystemServiceHelper.getSystemService("clipboard") ?: return null
+            val binder = ShizukuBinderWrapper(service)
+            data.writeInterfaceToken("android.content.IClipboard")
+            data.writeString("com.android.shell")
+            if (sdk >= 34) data.writeString(null)
+            data.writeInt(Process.myUid() / 100_000) // Android PER_USER_RANGE
+            if (sdk >= 34) data.writeInt(0)
+            if (!binder.transact(code, data, reply, 0)) return null
+            reply.readException()
+            if (reply.readInt() == 0) return null
+            val clip = ClipData.CREATOR.createFromParcel(reply)
+            if (clip.itemCount == 0) return null
+            val item = clip.getItemAt(0)
+            if (item.uri != null || item.intent != null) null else item.text?.toString()
+        } catch (e: Exception) {
+            Log.w("Bombaclip", "Clipboard IPC unavailable (${e.javaClass.simpleName})")
             null
+        } finally {
+            data.recycle()
+            reply.recycle()
         }
     }
 }

@@ -1,306 +1,320 @@
 package bombaclip.karasu
 
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.text.TextUtils
 import android.widget.Button
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textfield.TextInputEditText
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import rikka.shizuku.Shizuku
 
 class MainActivity : AppCompatActivity() {
-
     private lateinit var serverInput: TextInputEditText
     private lateinit var tokenInput: TextInputEditText
-    private lateinit var statusDot: ImageView
-    private lateinit var statusHeadline: TextView
-    private lateinit var statusSub: TextView
     private lateinit var startStop: Button
-    private lateinit var shizukuStatus: TextView
+    private lateinit var test: Button
     private lateinit var shizukuAction: Button
-    private lateinit var notifStatus: TextView
-
     private val prefs by lazy { getSharedPreferences("bombaclip", MODE_PRIVATE) }
-    private var shizukuListenerRegistered = false
+    private val syncing get() = prefs.getBoolean("syncing", false)
+    private var testing: Job? = null
+    private var testApi: Api? = null
+    private var checking: Job? = null
+    private var observing = false
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "syncing" || key == "offline") render()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
-
+        val scroll = findViewById<ScrollView>(R.id.scroll)
+        WindowCompat.getInsetsController(window, scroll).isAppearanceLightNavigationBars =
+            resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK !=
+                Configuration.UI_MODE_NIGHT_YES
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
         serverInput = findViewById(R.id.server)
         tokenInput = findViewById(R.id.token)
-        statusDot = findViewById(R.id.status_dot)
-        statusHeadline = findViewById(R.id.status_headline)
-        statusSub = findViewById(R.id.status_sub)
         startStop = findViewById(R.id.start_stop)
-        shizukuStatus = findViewById(R.id.shizuku_status)
+        test = findViewById(R.id.test)
         shizukuAction = findViewById(R.id.shizuku_action)
-        notifStatus = findViewById(R.id.notif_status)
-
-        serverInput.setText(prefs.getString("host", getString(R.string.server_hint)))
+        shizukuAction.isEnabled = false
+        adaptControls(scroll, resources.configuration)
+        serverInput.setText(prefs.getString("host", ""))
         tokenInput.setText(prefs.getString("token", ""))
-        statusSub.ellipsize = TextUtils.TruncateAt.MIDDLE
-        statusSub.isSingleLine = true
-
         findViewById<TextView>(R.id.version_footer).text =
-            getString(R.string.version_footer, appVersion())
-
-        val mirrorSwitch = findViewById<MaterialSwitch>(R.id.mirror_switch)
-        mirrorSwitch.isChecked = prefs.getBoolean("mirror_notifs", false)
-        mirrorSwitch.setOnCheckedChangeListener { _, on ->
+            getString(R.string.version_footer, packageManager.getPackageInfo(packageName, 0).versionName)
+        val mirror = findViewById<MaterialSwitch>(R.id.mirror_switch)
+        mirror.isChecked = prefs.getBoolean("mirror_notifs", false)
+        mirror.setOnCheckedChangeListener { _, on ->
             prefs.edit().putBoolean("mirror_notifs", on).apply()
+            refreshNotifUi()
             if (on && !hasNotificationAccess()) openNotificationSettings()
         }
-
-        findViewById<Button>(R.id.grant_access).setOnClickListener {
-            openNotificationSettings()
-        }
-        shizukuAction.setOnClickListener { requestShizukuPermission() }
+        findViewById<Button>(R.id.grant_access).setOnClickListener { openNotificationSettings() }
+        shizukuAction.setOnClickListener { requestPermission() }
         startStop.setOnClickListener {
-            if (prefs.getBoolean("syncing", false)) stopSync() else startSync()
+            cancelTest()
+            render()
+            if (syncing) {
+                prefs.edit().putBoolean("syncing", false).remove("offline").apply()
+                ClipboardSyncService.stop(this)
+            } else {
+                val host = validatedHost() ?: return@setOnClickListener
+                prefs.edit().putString("host", host).putString("token", tokenInput.text.toString().trim())
+                    .putBoolean("syncing", true).remove("offline").apply()
+                startServiceSafely()
+            }
+            render()
         }
-        findViewById<Button>(R.id.test).setOnClickListener { testConnection() }
+        test.setOnClickListener { testConnection() }
+        if (syncing) startServiceSafely()
+    }
 
-        observeShizukuBinder()
-        refreshShizukuUi()
-
-        // Resume a previous session: host + syncing flag persisted.
-        val host = prefs.getString("host", "").orEmpty().trim()
-        if (prefs.getBoolean("syncing", false) && host.startsWith("http")) {
-            Api.token = prefs.getString("token", "").orEmpty()
-            ClipboardSyncService.start(this, host)
-            renderSyncing(host)
-        } else {
+    private fun startServiceSafely() {
+        try {
+            ClipboardSyncService.start(this)
+        } catch (_: RuntimeException) {
             prefs.edit().putBoolean("syncing", false).apply()
-            renderIdle(if (host.isEmpty()) "enter your PC address below" else host)
+            toast(R.string.sync_failed)
         }
+    }
+
+    private fun validatedHost(): String? {
+        val host = serverInput.text.toString().trim()
+        if (!validHost(host)) {
+            serverInput.error = getString(R.string.bad_url)
+            return null
+        }
+        if (tokenInput.text.toString().trim().any { it.code !in 32..126 }) {
+            tokenInput.error = getString(R.string.bad_token)
+            return null
+        }
+        return host
+    }
+
+    private fun cancelTest() {
+        testing?.cancel()
+        testApi?.cancel()
+        testApi = null
+        test.isEnabled = true
+    }
+
+    private fun testConnection() {
+        val host = validatedHost() ?: return
+        val api = Api(host, tokenInput.text.toString().trim())
+        testApi = api
+        test.isEnabled = false
+        setStatus(R.color.status_warn, R.string.testing, host)
+        testing = lifecycleScope.launch {
+            val ok = try {
+                runInterruptible(Dispatchers.IO) { api.poll("") }
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            ensureActive()
+            testApi = null
+            test.isEnabled = true
+            val result = if (ok) R.string.reachable else R.string.unreachable
+            if (syncing) render()
+            else setStatus(if (ok) R.color.status_ok else R.color.status_bad, result, host)
+            toast(result)
+        }
+    }
+
+    private fun render() {
+        val host = prefs.getString("host", "").orEmpty().ifEmpty { getString(R.string.enter_address) }
+        val label = getString(if (syncing) R.string.stop_sync else R.string.start_sync)
+        if (startStop.text != label) startStop.text = label
+        when {
+            !syncing -> setStatus(R.color.status_idle, R.string.sync_off, host)
+            prefs.getBoolean("offline", false) -> setStatus(R.color.status_warn, R.string.retrying, host)
+            else -> setStatus(R.color.status_ok, R.string.syncing, host)
+        }
+    }
+
+    private fun setStatus(color: Int, headline: Int, sub: String) {
+        val dot = findViewById<ImageView>(R.id.status_dot)
+        if (dot.isLaidOut && dot.tag != color) {
+            dot.alpha = 0.4f
+            dot.animate().alpha(1f).setDuration(180).start()
+        }
+        dot.tag = color
+        dot.setColorFilter(ContextCompat.getColor(this, color))
+        findViewById<TextView>(R.id.status_headline).setText(headline)
+        findViewById<TextView>(R.id.status_sub).text = sub
+    }
+
+    private val received = Shizuku.OnBinderReceivedListener { refreshShizuku() }
+    private val dead = Shizuku.OnBinderDeadListener { refreshShizuku() }
+    private val permission = Shizuku.OnRequestPermissionResultListener { code, result ->
+        if (observing && code == REQUEST) {
+            if (result != PackageManager.PERMISSION_GRANTED) toast(R.string.shizuku_denied)
+            refreshShizuku()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        observing = true
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        Shizuku.addBinderReceivedListener(received)
+        Shizuku.addBinderDeadListener(dead)
+        Shizuku.addRequestPermissionResultListener(permission)
+        render()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshShizukuUi()
+        refreshShizuku()
         refreshNotifUi()
     }
 
-    // ---------------------------------------------------------- sync control
+    override fun onStop() {
+        observing = false
+        prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+        Shizuku.removeBinderReceivedListener(received)
+        Shizuku.removeBinderDeadListener(dead)
+        Shizuku.removeRequestPermissionResultListener(permission)
+        checking?.cancel()
+        cancelTest()
+        super.onStop()
+    }
 
-    private fun startSync() {
-        val host = serverInput.text.toString().trim()
-        if (!host.startsWith("http://") && !host.startsWith("https://")) {
-            serverInput.error = "must start with http:// or https://"
+    private fun refreshShizuku() {
+        if (!observing) return
+        if (ShizukuClipboard.transaction(Build.VERSION.SDK_INT) == null) {
+            findViewById<TextView>(R.id.shizuku_status).setText(
+                if (Build.VERSION.SDK_INT < 29) R.string.native_clipboard else R.string.unsupported_clipboard
+            )
+            shizukuAction.visibility = android.view.View.GONE
             return
         }
-        val token = tokenInput.text.toString().trim()
-        prefs.edit().putString("host", host).putString("token", token)
-            .putBoolean("syncing", true).apply()
-        Api.token = token
-        ClipboardSyncService.start(this, host)
-        renderSyncing(host)
-        toast("syncing with $host")
-    }
-
-    private fun stopSync() {
-        ClipboardSyncService.stop(this)
-        prefs.edit().putBoolean("syncing", false).apply()
-        renderIdle(prefs.getString("host", "").orEmpty())
-        toast("sync stopped")
-    }
-
-    private fun testConnection() {
-        val host = serverInput.text.toString().trim()
-        if (!host.startsWith("http")) {
-            serverInput.error = "must start with http:// or https://"
-            return
-        }
-        Api.token = tokenInput.text.toString().trim()
-        renderBusy("Testing…", host)
-        Thread {
-            val ok = try {
-                Api.poll(host, "").second
-            } catch (_: Exception) {
-                false
+        checking?.cancel()
+        checking = lifecycleScope.launch {
+            val state = runInterruptible(Dispatchers.IO) { ShizukuClipboard.status() }
+            val via = when (state?.uid) {
+                0 -> getString(R.string.via_root)
+                2000 -> getString(R.string.via_adb)
+                else -> ""
             }
-            runOnUiThread {
-                if (ok) {
-                    setStatus(R.color.status_ok, "Server reachable", host)
-                    toast("server answered")
-                } else {
-                    setStatus(R.color.status_bad, "No answer",
-                        "check the address, port and token")
-                    toast("server did not answer")
-                }
+            findViewById<TextView>(R.id.shizuku_status).text = when {
+                state == null -> getString(R.string.shizuku_off)
+                state.granted -> getString(R.string.shizuku_granted, via)
+                else -> getString(R.string.shizuku_needed, via)
             }
-        }.start()
-    }
-
-    // ---------------------------------------------------------- status render
-
-    private fun renderIdle(sub: String) {
-        setStatus(R.color.status_idle, "Sync off",
-            sub.ifBlank { "enter your PC address below" })
-        startStop.text = "Start sync"
-    }
-
-    private fun renderSyncing(host: String) {
-        setStatus(R.color.status_ok, "Syncing", host)
-        startStop.text = "Stop sync"
-    }
-
-    private fun renderBusy(headline: String, sub: String) {
-        setStatus(R.color.status_warn, headline, sub)
-    }
-
-    private fun setStatus(colorRes: Int, headline: String, sub: String) {
-        statusDot.setColorFilter(ContextCompat.getColor(this, colorRes))
-        statusHeadline.text = headline
-        statusSub.text = sub
-    }
-
-    // ---------------------------------------------------------- shizuku
-
-    private fun observeShizukuBinder() {
-        Shizuku.addBinderReceivedListenerSticky {
-            runOnUiThread { refreshShizukuUi() }
-        }
-        Shizuku.addBinderDeadListener {
-            runOnUiThread {
-                shizukuStatus.text = "Shizuku not running"
-                shizukuAction.isEnabled = true
-            }
+            shizukuAction.isEnabled = state?.granted == false
+            shizukuAction.setText(if (state?.granted == true) R.string.granted else R.string.authorize)
         }
     }
 
-    private fun refreshShizukuUi() {
-        if (!Shizuku.pingBinder()) {
-            shizukuStatus.text = "Shizuku not running — foreground sync only"
-            shizukuAction.isEnabled = false
-            return
-        }
-        // Root and non-root phones converge here: Shizuku abstracts both.
-        // getUid tells which mode the server runs in (0 = root, 2000 = ADB).
-        val mode = try {
-            when (Shizuku.getUid()) {
-                0 -> "via root"
-                2000 -> "via ADB"
-                else -> null
-            }
-        } catch (_: Exception) {
-            null
-        }
-        val via = if (mode != null) " $mode" else ""
-        val granted = try {
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Exception) {
-            false
-        }
-        if (granted) {
-            shizukuStatus.text = "ready for background sync$via"
-            shizukuAction.text = "Granted"
-            shizukuAction.isEnabled = false
-        } else {
-            shizukuStatus.text = "permission needed for background sync$via"
-            shizukuAction.text = "Authorize"
-            shizukuAction.isEnabled = true
-        }
-    }
-
-    private fun requestShizukuPermission() {
-        // Shizuku drops requests with no result listener, so register one
-        // exactly once; it unregisters itself after a grant.
-        if (!shizukuListenerRegistered) {
-            shizukuListenerRegistered = true
-            Shizuku.addRequestPermissionResultListener(object :
-                Shizuku.OnRequestPermissionResultListener {
-                override fun onRequestPermissionResult(code: Int, result: Int) {
-                    if (result == PackageManager.PERMISSION_GRANTED) {
-                        Shizuku.removeRequestPermissionResultListener(this)
-                        shizukuListenerRegistered = false
-                    }
-                    runOnUiThread { refreshShizukuUi() }
-                }
-            })
-        }
-        try {
-            if (Shizuku.shouldShowRequestPermissionRationale()) {
-                toast("allow bombaclip in the Shizuku app first")
-                return
-            }
-            Shizuku.requestPermission(1)
-        } catch (_: IllegalStateException) {
-            // Binder not ready yet; the sticky listener retries on arrival.
-            toast("waiting for Shizuku…")
-        } catch (_: Exception) {
-            toast("Shizuku request failed")
-        }
-    }
-
-    // ---------------------------------------------------------- notifications
-
-    private fun hasNotificationAccess(): Boolean {
-        val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
-        if (flat.isNullOrEmpty()) return false
-        val me = ComponentName(this, NotificationMirror::class.java)
-        return flat.split(":").any {
+    private fun requestPermission() {
+        shizukuAction.isEnabled = false
+        lifecycleScope.launch {
             try {
-                ComponentName.unflattenFromString(it) == me
-            } catch (_: Exception) {
-                false
+                val denied = runInterruptible(Dispatchers.IO) {
+                    Shizuku.shouldShowRequestPermissionRationale().also {
+                        if (!it) Shizuku.requestPermission(REQUEST)
+                    }
+                }
+                if (denied) {
+                    toast(R.string.shizuku_denied)
+                    refreshShizuku()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: RuntimeException) {
+                ensureActive()
+                toast(R.string.request_failed)
+                refreshShizuku()
             }
         }
+    }
+
+    private fun hasNotificationAccess() = if (Build.VERSION.SDK_INT >= 27) {
+        getSystemService(NotificationManager::class.java)
+            .isNotificationListenerAccessGranted(ComponentName(this, NotificationMirror::class.java))
+    } else {
+        packageName in NotificationManagerCompat.getEnabledListenerPackages(this)
     }
 
     private fun refreshNotifUi() {
-        notifStatus.text =
-            if (hasNotificationAccess()) "allowed" else "needed for notification mirror"
-        // Mirror without access is a silent no-op; nudge instead of nagging.
-        if (findViewById<MaterialSwitch>(R.id.mirror_switch).isChecked && !hasNotificationAccess()) {
-            notifStatus.text = "mirror is on but access is off — tap Grant"
-        }
+        val allowed = hasNotificationAccess()
+        findViewById<TextView>(R.id.notif_status).setText(when {
+            allowed -> R.string.allowed
+            prefs.getBoolean("mirror_notifs", false) -> R.string.mirror_needs_access
+            else -> R.string.need_access
+        })
+        findViewById<Button>(R.id.grant_access).setText(if (allowed) R.string.granted else R.string.grant)
     }
 
     private fun openNotificationSettings() {
-        try {
-            if (Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).apply {
                     putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
-                        ComponentName(this@MainActivity, NotificationMirror::class.java)
-                            .flattenToString())
+                        ComponentName(this@MainActivity, NotificationMirror::class.java).flattenToString())
                 })
-            } else {
-                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                return
+            } catch (_: RuntimeException) {
+                // Some OEMs only expose the general settings page.
             }
-        } catch (_: Exception) {
-            try {
-                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-            } catch (_: Exception) {
-                toast("open Settings → Notification access")
-            }
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        } catch (_: RuntimeException) {
+            toast(R.string.open_settings)
         }
     }
 
-    private fun toast(s: String) {
-        Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
-    }
+    private fun toast(message: Int) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 
-    private fun appVersion(): String = try {
-        val info = if (Build.VERSION.SDK_INT >= 33) {
-            packageManager.getPackageInfo(packageName,
-                PackageManager.PackageInfoFlags.of(0))
-        } else {
-            @Suppress("DEPRECATION")
-            packageManager.getPackageInfo(packageName, 0)
+    companion object {
+        private const val REQUEST = 1
+    }
+}
+
+// Keep labels and touch targets intact in split-screen and at large font scales.
+internal fun adaptControls(root: ScrollView, config: Configuration) {
+    if (config.screenWidthDp >= 360 && config.fontScale <= 1.25f) return
+    for (id in listOf(R.id.sync_actions, R.id.shizuku_row, R.id.access_row)) {
+        val row = root.findViewById<LinearLayout>(id)
+        row.orientation = LinearLayout.VERTICAL
+        for (index in 0 until row.childCount) {
+            row.getChildAt(index).layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
-        info.versionName ?: ""
-    } catch (_: Exception) {
-        ""
     }
 }

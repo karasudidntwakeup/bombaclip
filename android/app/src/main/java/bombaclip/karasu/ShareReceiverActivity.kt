@@ -1,92 +1,69 @@
 package bombaclip.karasu
 
-import android.app.Activity
+import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
-import java.io.InputStream
+import androidx.activity.ComponentActivity
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 
-/** Appears in the system share sheet to push content straight to the PC. */
-class ShareReceiverActivity : Activity() {
-
+class ShareReceiverActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences("bombaclip", MODE_PRIVATE)
-        val host = prefs.getString("host", "").orEmpty()
-        if (!host.startsWith("http")) {
-            toast("configure bombaclip first")
+        val model = ViewModelProvider(this)[ShareModel::class.java]
+        val result = model.send(intent)
+        lifecycleScope.launch {
+            Toast.makeText(this@ShareReceiverActivity, result.await(), Toast.LENGTH_SHORT).show()
             finish()
-            return
-        }
-        Api.token = prefs.getString("token", "").orEmpty()
-
-        val intent = intent ?: run { finish(); return }
-        val type = intent.type?.lowercase() ?: ""
-        val sendText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-        val sendUri = if (type.startsWith("image/")) {
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-            }
-        } else null
-
-        when {
-            sendUri != null -> Api.postAsync {
-                if (sendImage(host, sendUri, type)) toast("sent to PC")
-                else toast("failed to send")
-                runOnUiThread { finish() }
-            }
-            !sendText.isNullOrEmpty() -> Api.postAsync {
-                if (runCatching { Api.postText(host, sendText) }.getOrDefault(false)) {
-                    toast("sent to PC")
-                } else {
-                    toast("failed to send")
-                }
-                runOnUiThread { finish() }
-            }
-            else -> {
-                toast("nothing to share")
-                finish()
-            }
         }
     }
+}
 
-    private fun sendImage(host: String, uri: Uri, fallbackType: String): Boolean {
-        return try {
-            val ct = contentResolver.getType(uri)?.lowercase()?.ifBlank { null }
-                ?: fallbackType.ifBlank { "image/png" }
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes(MAX_BYTES) }
-                ?: return false
-            Api.postImage(host, bytes, ct)
+// Survives rotation without posting the same share twice or retaining an Activity.
+class ShareModel(application: Application) : AndroidViewModel(application) {
+    private var request: Deferred<Int>? = null
+
+    fun send(intent: Intent): Deferred<Int> = request ?: viewModelScope.async {
+        try {
+            runInterruptible(Dispatchers.IO) { upload(intent) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            false
+            R.string.send_failed
         }
-    }
+    }.also { request = it }
 
-    /** Size-capped read. (No available() pre-check: it is only an estimate
-     *  and wrongly rejects valid streams on some providers.) */
-    private fun InputStream.readBytes(max: Int): ByteArray? {
-        val out = java.io.ByteArrayOutputStream()
-        val buf = ByteArray(1 shl 16)
-        var total = 0
-        while (true) {
-            val n = read(buf)
-            if (n < 0) break
-            total += n
-            if (total > max) return null
-            out.write(buf, 0, n)
+    private fun upload(intent: Intent): Int {
+        val app = getApplication<Application>()
+        if (intent.action != Intent.ACTION_SEND) return R.string.nothing_to_share
+        val api = Api.saved(app.getSharedPreferences("bombaclip", Context.MODE_PRIVATE))
+            ?: return R.string.configure_first
+        val type = intent.type?.lowercase() ?: return R.string.nothing_to_share
+        if (type.startsWith("image/")) {
+            val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+                ?: return R.string.nothing_to_share
+            require(uri.authority != "${app.packageName}.fileprovider")
+            app.contentResolver.withImage(uri, type, app.cacheDir) { file, mime, _ ->
+                api.postImage(file, mime)
+            }
+        } else {
+            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            if (type != "text/plain" || text.isNullOrEmpty()) return R.string.nothing_to_share
+            api.postText(text)
         }
-        return out.toByteArray()
-    }
-
-    private fun toast(s: String) = runOnUiThread {
-        Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
-    }
-
-    companion object {
-        private const val MAX_BYTES = 100 * 1024 * 1024 // reject >100MB
+        return R.string.sent
     }
 }

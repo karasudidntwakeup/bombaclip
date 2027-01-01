@@ -1,111 +1,151 @@
 package bombaclip.karasu
 
+import android.content.SharedPreferences
+import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.ThreadFactory
-import java.util.concurrent.atomic.AtomicInteger
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.URI
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
-data class ClipState(
-    val kind: String,
-    val hash: String,
-    val text: String = "",
-    val ct: String = "text/plain",
-)
+data class ClipState(val kind: String, val hash: String, val text: String, val ct: String)
 
-object Api {
-    @Volatile var token = ""
+// SHA-1 is the PC protocol's change identifier, never a credential.
+fun clipHash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-1").digest(bytes).hex()
 
-    private const val CONNECT_TIMEOUT = 3000
-    private const val READ_TIMEOUT = 5000
+fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 
-    /** Single shared pool for fire-and-forget posts: caps thread churn when a
-     *  burst of clipboard/notification events arrives at once. */
-    private val io: ExecutorService = Executors.newFixedThreadPool(2,
-        object : ThreadFactory {
-            private val n = AtomicInteger()
-            override fun newThread(r: Runnable) =
-                Thread(r, "bombaclip-io-${n.incrementAndGet()}").apply {
-                    isDaemon = true
-                }
-        })
+fun validHost(host: String): Boolean {
+    val uri = try { URI(host) } catch (_: java.net.URISyntaxException) { return false }
+    return uri.scheme?.lowercase() in listOf("http", "https") && !uri.host.isNullOrBlank() &&
+        uri.userInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
+        (uri.port == -1 || uri.port in 1..65535) && !uri.rawAuthority.endsWith(':') &&
+        host.toHttpUrlOrNull() != null
+}
 
-    fun postAsync(block: () -> Unit) {
-        io.execute {
-            try {
-                block()
-            } catch (_: Exception) {
-            }
+private val imageType = Regex("image/[a-zA-Z0-9.+_-]+")
+fun validImage(type: String) = imageType.matches(type)
+
+private const val IMAGE_LIMIT = 100 * 1024 * 1024
+private const val JSON_LIMIT = 2 * 1024 * 1024
+const val TEXT_LIMIT = 200_000
+
+fun InputStream.copyBounded(out: OutputStream, limit: Int = IMAGE_LIMIT, digest: MessageDigest? = null): Int {
+    val buffer = ByteArray(32768)
+    var total = 0
+    while (true) {
+        if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
+        val n = read(buffer)
+        if (n == -1) return total
+        if (n > limit - total) throw IOException("Transfer exceeds size limit")
+        out.write(buffer, 0, n)
+        digest?.update(buffer, 0, n)
+        total += n
+    }
+}
+
+// One immutable endpoint per operation/session. A connection test cannot change live credentials.
+class Api(val host: String, private val token: String) {
+    companion object {
+        private val client by lazy {
+            OkHttpClient.Builder()
+                .followRedirects(false)
+                .retryOnConnectionFailure(false)
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .writeTimeout(8, TimeUnit.SECONDS)
+                .callTimeout(30, TimeUnit.SECONDS)
+                .build()
+        }
+
+        fun saved(prefs: SharedPreferences): Api? {
+            val values = prefs.all
+            val host = values["host"] as? String ?: return null
+            return if (validHost(host)) Api(host, values["token"] as? String ?: "") else null
         }
     }
 
-    private fun conn(host: String, path: String): HttpURLConnection {
-        val c = URL("${host.trimEnd('/')}$path").openConnection() as HttpURLConnection
-        if (token.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $token")
-        c.connectTimeout = CONNECT_TIMEOUT
-        c.readTimeout = READ_TIMEOUT
-        return c
+    fun sameEndpoint(other: Api?) = host == other?.host && token == other.token
+
+    private fun request(path: String) = Request.Builder().url(host.trimEnd('/') + path).apply {
+        if (token.isNotEmpty()) header("Authorization", "Bearer $token")
     }
 
-    /** Always disconnect: the server answers `Connection: close`, so without
-     *  this every poll leaked a socket in CLOSE_WAIT until GC. */
-    private fun <T> with(host: String, path: String, block: (HttpURLConnection) -> T): T {
-        val c = conn(host, path)
+    // Each Api belongs to a single sequential worker. Cancel the socket too:
+    // interrupting a thread alone cannot reliably wake a blocked network read.
+    @Volatile private var activeCall: Call? = null
+    @Volatile private var cancelled = false
+
+    fun cancel() {
+        cancelled = true
+        activeCall?.cancel()
+    }
+
+    private fun <T> execute(request: Request.Builder, read: (Response) -> T): T {
+        val call = client.newCall(request.build())
+        activeCall = call
         try {
-            return block(c)
+            if (cancelled || Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
+            call.execute().use {
+                if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
+                return read(it)
+            }
         } finally {
-            try {
-                // Drain errors so the pool can reuse the socket when possible.
-                if (c.responseCode >= 400) c.errorStream?.close()
-            } catch (_: Exception) {
+            activeCall = null
+        }
+    }
+
+    fun poll(since: String): ClipState? = execute(request("/clipboard?since=$since")) {
+        if (it.code == 204) return@execute null
+        if (it.code != 200) throw IOException("Unexpected clipboard response")
+        val bytes = ByteArrayOutputStream()
+        it.body!!.byteStream().copyBounded(bytes, JSON_LIMIT)
+        val json = JSONObject(bytes.toString("UTF-8"))
+        val hash = json.getString("h")
+        require(hash.matches(Regex("[a-f0-9]{40}")))
+        when (val kind = json.getString("kind")) {
+            "text" -> {
+                val text = json.getString("text")
+                require(text.length <= TEXT_LIMIT && clipHash(text.toByteArray()) == hash)
+                ClipState(kind, hash, text, "text/plain")
             }
-            c.disconnect()
-        }
-    }
-
-    private fun postBytes(host: String, body: ByteArray, ct: String): Boolean =
-        with(host, "/clipboard") {
-            it.requestMethod = "POST"
-            it.doOutput = true
-            it.setRequestProperty("Content-Type", ct)
-            it.setFixedLengthStreamingMode(body.size)
-            it.outputStream.use { o -> o.write(body) }
-            it.responseCode in 200..299
-        }
-
-    /** Polls /clipboard?since=. Returns (newState or null if unchanged, httpOk). */
-    fun poll(host: String, since: String): Pair<ClipState?, Boolean> = with(host, "/clipboard?since=$since") {
-        when (it.responseCode) {
-            204 -> null to true
-            200 -> {
-                val j = JSONObject(it.inputStream.bufferedReader().readText())
-                ClipState(j.getString("kind"), j.getString("h"),
-                    j.optString("text", ""), j.optString("ct", "text/plain")) to true
+            "image" -> {
+                val type = json.getString("ct")
+                require(validImage(type))
+                ClipState(kind, hash, "", type)
             }
-            else -> null to false
+            else -> throw IOException("Unknown clipboard type")
         }
     }
 
-    fun image(host: String): ByteArray = with(host, "/image") {
-        it.inputStream.use { b -> b.readBytes() }
+    fun download(file: File, hash: String) = execute(request("/image")) {
+        val digest = MessageDigest.getInstance("SHA-1")
+        val size = file.outputStream().use { out -> it.body!!.byteStream().copyBounded(out, digest = digest) }
+        // /image can change between the metadata request and this GET.
+        if (size == 0 || digest.digest().hex() != hash) throw IOException("Image changed")
     }
 
-    fun postText(host: String, text: String): Boolean =
-        postBytes(host, text.toByteArray(), "text/plain; charset=utf-8")
+    fun postText(text: String) {
+        execute(request("/clipboard").post(text.toRequestBody("text/plain; charset=utf-8".toMediaType()))) {}
+    }
 
-    fun postImage(host: String, bytes: ByteArray, mime: String = "image/png"): Boolean =
-        postBytes(host, bytes, mime)
+    fun postImage(file: File, type: String) {
+        require(validImage(type) && file.length() in 1..IMAGE_LIMIT.toLong())
+        execute(request("/clipboard").post(file.asRequestBody(type.toMediaType()))) {}
+    }
 
-    fun postNotification(host: String, j: JSONObject): Boolean =
-        with(host, "/notification") {
-            val body = j.toString().toByteArray()
-            it.requestMethod = "POST"
-            it.doOutput = true
-            it.setRequestProperty("Content-Type", "application/json")
-            it.setFixedLengthStreamingMode(body.size)
-            it.outputStream.use { o -> o.write(body) }
-            it.responseCode in 200..299
-        }
+    fun postNotification(json: JSONObject) {
+        execute(request("/notification").post(json.toString().toRequestBody("application/json".toMediaType()))) {}
+    }
 }

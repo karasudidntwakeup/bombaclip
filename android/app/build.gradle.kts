@@ -13,8 +13,9 @@ android {
         applicationId = "bombaclip.karasu"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "3.3.1"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 8
+        versionName = "3.3.2"
     }
 
     signingConfigs {
@@ -36,7 +37,13 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            resValue("string", "launcher_name", "bombaclip Debug")
+        }
         release {
+            resValue("string", "launcher_name", "bombaclip")
             // R8 + resource shrinking: dead code (AppCompat/Material extras,
             // Shizuku provider paths we never touch) is stripped from the APK.
             isMinifyEnabled = true
@@ -60,9 +67,19 @@ kotlin {
 }
 
 dependencies {
-    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core)
+    implementation(libs.lifecycle.runtime)
+    implementation(libs.lifecycle.viewmodel)
+    implementation(libs.okhttp)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.material)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.mockwebserver)
+    testImplementation(libs.json)
+    androidTestImplementation(libs.mockwebserver)
+    androidTestImplementation(libs.androidx.test)
+    androidTestImplementation(libs.androidx.runner)
 }

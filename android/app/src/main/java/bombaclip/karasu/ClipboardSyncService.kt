@@ -5,46 +5,50 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
+import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.security.MessageDigest
 
-/** Synchronizes clipboard both ways:
- *  - PC -> phone: poll the server, mirror changes into the phone clipboard.
- *  - phone -> PC: OnPrimaryClipChangedListener POSTs new phone copies to the
- *    server (which runs wl-copy). The listener ignores writes we just made
- *    (lastPhoneHash) so copies never loop back. */
 class ClipboardSyncService : Service() {
-
-    @Volatile private var running = false
-    @Volatile private var base = ""
-    @Volatile private var lastHash = ""
-    @Volatile private var lastPhoneHash = ""
-    @Volatile private var failures = 0
-    private var thread: Thread? = null
-
     private val prefs by lazy { getSharedPreferences("bombaclip", MODE_PRIVATE) }
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val clipboard by lazy { getSystemService(CLIPBOARD_SERVICE) as ClipboardManager }
+    private val clipboard by lazy { getSystemService(ClipboardManager::class.java) }
+    private val scope = MainScope()
+    private var worker: Job? = null
+    private var endpoint: Api? = null
+    private var watching = false
+    private val changes = Channel<Unit>(Channel.CONFLATED)
+    private var revision = 0L
+    private val listener = ClipboardManager.OnPrimaryClipChangedListener {
+        revision++
+        changes.trySend(Unit)
+    }
 
     companion object {
-        private const val POLL_MS = 1500L
-        private const val MAX_BACKOFF_MS = 15_000L
-
-        fun start(context: Context, base: String) {
-            ContextCompat.startForegroundService(context,
-                Intent(context, ClipboardSyncService::class.java)
-                    .putExtra("base", base))
+        fun start(context: Context) {
+            ContextCompat.startForegroundService(context, Intent(context, ClipboardSyncService::class.java))
         }
 
         fun stop(context: Context) {
@@ -52,192 +56,202 @@ class ClipboardSyncService : Service() {
         }
     }
 
-    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        onPhoneClipChanged()
-    }
-
-    override fun onCreate() {
-        super.onCreate()
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
-            .createNotificationChannel(NotificationChannel("sync", "bombaclip sync",
-                NotificationManager.IMPORTANCE_LOW))
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        base = intent?.getStringExtra("base")
-            ?: prefs.getString("host", "")
-            ?: ""
-        val savedToken = prefs.getString("token", "") ?: ""
-        if (savedToken.isNotEmpty()) Api.token = savedToken
-        if (base.isBlank()) {
-            stopSelf()
-            return START_NOT_STICKY
+        val api = Api.saved(prefs)
+        if (api == null || !prefs.getBoolean("syncing", false)) return shutdown()
+        if (worker?.isActive == true && api.sameEndpoint(endpoint)) return START_STICKY
+        try {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel("sync", getString(R.string.sync_channel), NotificationManager.IMPORTANCE_LOW)
+            )
+            val notification = NotificationCompat.Builder(this, "sync")
+                .setContentTitle(getString(R.string.launcher_name))
+                .setContentText(getString(R.string.sync_target, api.host))
+                .setSmallIcon(R.drawable.ic_sync)
+                .setOngoing(true)
+                .setContentIntent(PendingIntent.getActivity(this, 0,
+                    Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+                .build()
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(1, notification)
+            }
+            if (!watching) {
+                clipboard.addPrimaryClipChangedListener(listener)
+                watching = true
+            }
+        } catch (e: RuntimeException) {
+            Log.w("Bombaclip", "Cannot start sync (${e.javaClass.simpleName})")
+            return shutdown()
         }
-        prefs.edit().putString("host", base).putBoolean("syncing", true).apply()
-        // Reuse the persisted hash so a restart never re-copies content we
-        // already pushed (no copy storm when toggling sync on and off).
-        lastHash = if (prefs.getString("syncedHost", "") == base)
-            prefs.getString("lastHash", "") ?: "" else ""
-
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(1, notif())
-        }
-        // Enable auto-restart after the OS kills us in the background.
-        startWatching()
+        cancelWorker()
+        endpoint = api
+        changes.tryReceive()
+        worker = scope.launch { Session(api).run() }
         return START_STICKY
     }
 
-    private fun notif() = NotificationCompat.Builder(this, "sync")
-        .setContentTitle("bombaclip")
-        .setContentText("syncing with $base")
-        .setSmallIcon(android.R.drawable.stat_notify_sync)
-        .setOngoing(true)
-        .setContentIntent(PendingIntent.getActivity(this, 0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
-        .build()
-
-    /** Hooks the phone clipboard listener (main thread only). */
-    private fun startWatching() {
-        running = true
-        mainHandler.post { clipboard.addPrimaryClipChangedListener(clipListener) }
-        if (thread?.isAlive != true) {
-            thread = Thread { loop() }.apply { start() }
-        }
+    private fun cancelWorker() {
+        worker?.cancel()
+        endpoint?.cancel()
+        endpoint = null
     }
 
-    private fun loop() {
-        while (running) {
-            pollOnce()
-            pollPhoneClip()
-            // Back off while the server is unreachable so a dead PC doesn't
-            // keep the radio/CPU hot; instant recovery on the next success.
-            val wait = if (failures == 0) POLL_MS
-                else minOf(POLL_MS shl minOf(failures, 3), MAX_BACKOFF_MS)
+    private fun shutdown(): Int {
+        cancelWorker()
+        prefs.edit().putBoolean("syncing", false).remove("offline").apply()
+        stopSelf()
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        shutdown()
+    }
+
+    // One writer per session. All network, provider, hashing and Shizuku work
+    // runs off main. Returning to the main dispatcher checks cancellation before
+    // changing the clipboard or persisting a hash from an old session.
+    private inner class Session(private val api: Api) {
+        private var lastHash = if (prefs.getString("syncedHost", "") == api.host)
+            prefs.getString("lastHash", "").orEmpty() else ""
+        private var lastPhoneHash: String? = null
+        private var pending: ClipData? = null
+        private var failures = 0
+
+        suspend fun run() {
+            var handled = revision
+            while (currentCoroutineContext().isActive && prefs.getBoolean("syncing", false)) {
+                try {
+                    val before = revision
+                    if (handled != before) {
+                        handled = before
+                        pending = runInterruptible(Dispatchers.IO) { clipboard.primaryClip }
+                    }
+                    upload()
+                    if (revision == before) poll(before)
+                    if (failures != 0 || prefs.getBoolean("offline", false)) {
+                        prefs.edit().remove("offline").apply()
+                    }
+                    failures = 0
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Blocking I/O may throw IOException instead of CancellationException.
+                    currentCoroutineContext().ensureActive()
+                    if (!prefs.getBoolean("syncing", false)) return
+                    if (failures == 0) {
+                        Log.w("Bombaclip", "Sync failed, retrying (${e.javaClass.simpleName})")
+                        prefs.edit().putBoolean("offline", true).apply()
+                    }
+                    failures = minOf(failures + 1, 4)
+                }
+                val wait = minOf(1500L shl failures, 15000L)
+                if (handled == revision) withTimeoutOrNull(wait) { changes.receive() }
+            }
+        }
+
+        private suspend fun upload() {
+            val clip = pending
+            // A pre-existing clipboard is not a new phone copy. Never push it
+            // over the PC's content when starting or changing servers.
+            if (clip == null && lastPhoneHash == null) {
+                lastPhoneHash = runInterruptible(Dispatchers.IO) {
+                    ShizukuClipboard.read()?.let { clipHash(it.toByteArray()) }.orEmpty()
+                }
+                return
+            }
+            val hash = runInterruptible(Dispatchers.IO) {
+                val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                val uri = item?.uri
+                if (uri != null) {
+                    if (uri.authority == "$packageName.fileprovider" ||
+                        uri.scheme != "content" || !clip.description.hasMimeType("image/*")) {
+                        return@runInterruptible null
+                    }
+                    val type = clip.description.getMimeType(0)
+                    var staged = false
+                    try {
+                        contentResolver.withImage(uri, type, cacheDir) { file, mime, h ->
+                            staged = true
+                            if (h != lastPhoneHash) api.postImage(file, mime)
+                            h
+                        }
+                    } catch (e: Exception) {
+                        if (staged) throw e
+                        // A revoked URI grant cannot be retried indefinitely.
+                        Log.w("Bombaclip", "Cannot read image (${e.javaClass.simpleName})")
+                        null
+                    }
+                } else {
+                    val text = (if (clip == null) ShizukuClipboard.read() else item?.text?.toString())
+                        ?: return@runInterruptible null
+                    if (text.length > TEXT_LIMIT) return@runInterruptible null
+                    val h = clipHash(text.toByteArray())
+                    if (h != lastPhoneHash) api.postText(text)
+                    h
+                }
+            }
+            pending = null
+            if (hash != null && hash != lastPhoneHash) record(hash)
+        }
+
+        private suspend fun poll(before: Long) {
+            val state = runInterruptible(Dispatchers.IO) { api.poll(lastHash) } ?: return
+            if (revision != before || state.hash == lastHash) return
+            val clip = runInterruptible(Dispatchers.IO) {
+                if (state.kind == "image") imageClip(state)
+                else ClipData.newPlainText("bombaclip", state.text)
+            }
+            // Background copies may never trigger our listener. Recheck after
+            // a slow GET so a more recent phone copy wins on the next pass.
+            val phoneChanged = runInterruptible(Dispatchers.IO) {
+                val text = ShizukuClipboard.read()
+                text != null && text.length <= TEXT_LIMIT && clipHash(text.toByteArray()) != lastPhoneHash
+            }
+            if (phoneChanged || revision != before || !prefs.getBoolean("syncing", false)) return
+            clipboard.setPrimaryClip(clip)
+            record(state.hash)
+            if (state.kind == "image") withContext(Dispatchers.IO) {
+                File(cacheDir, "clips").listFiles()?.filter { !it.name.startsWith(state.hash) }
+                    ?.forEach { it.delete() }
+            }
+        }
+
+        private fun record(hash: String) {
+            lastPhoneHash = hash
+            lastHash = hash
+            prefs.edit().putString("lastHash", hash).putString("syncedHost", api.host).apply()
+        }
+
+        private fun imageClip(state: ClipState): ClipData {
+            val dir = File(cacheDir, "clips").apply { mkdirs() }
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(state.ct) ?: "img"
+            val file = File(dir, "${state.hash}.$ext")
+            val temp = File.createTempFile("download-", ".tmp", cacheDir)
             try {
-                Thread.sleep(wait)
-            } catch (e: InterruptedException) {
-                break // stop requested via onDestroy
+                api.download(temp, state.hash)
+                check(temp.renameTo(file))
+            } finally {
+                temp.delete()
             }
+            val uri = FileProvider.getUriForFile(this@ClipboardSyncService, "$packageName.fileprovider", file)
+            return ClipData(ClipDescription("bombaclip", arrayOf(state.ct)), ClipData.Item(uri))
         }
     }
-
-    private fun pollOnce() {
-        try {
-            val (state, ok) = Api.poll(base, lastHash)
-            if (!ok) {
-                failures++
-                return
-            }
-            failures = 0
-            if (state != null) {
-                lastHash = state.hash
-                applyToClipboard(state)
-                prefs.edit().putString("lastHash", lastHash)
-                    .putString("syncedHost", base)
-                    .apply()
-            }
-        } catch (_: Exception) {
-            failures++
-        }
-    }
-
-    /** Background phone->PC fallback: app-own reads return null on Android 15+,
-     *  so poll via Shizuku (shell uid) instead. */
-    private fun pollPhoneClip() {
-        val text = ShizukuClipboard.read() ?: return
-        val h = sha1(text.toByteArray())
-        if (h == lastPhoneHash) return
-        lastPhoneHash = h
-        Api.postAsync { Api.postText(base, text) }
-    }
-
-    /** Clipboard writes must run on a Looper thread; the poll loop has none. */
-    private fun applyToClipboard(s: ClipState) {
-        lastPhoneHash = s.hash
-        if (s.kind == "image") {
-            val bytes = try {
-                Api.image(base)
-            } catch (_: Exception) {
-                return
-            }
-            val ct = s.ct.ifBlank { "image/png" }
-            val ext = when {
-                ct.contains("jpeg") -> "jpg"
-                ct.contains("png") -> "png"
-                ct.contains("webp") -> "webp"
-                ct.contains("gif") -> "gif"
-                else -> "img"
-            }
-            val file = File(cacheDir, "clip.$lastHash.$ext")
-            try {
-                file.writeBytes(bytes)
-            } catch (_: Exception) {
-                return
-            }
-            pruneImageCache(keep = file.name)
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-            val description = android.content.ClipDescription("bombaclip", arrayOf(ct))
-            mainHandler.post { clipboard.setPrimaryClip(ClipData(description, ClipData.Item(uri))) }
-        } else {
-            val clip = ClipData.newPlainText("bombaclip", s.text)
-            mainHandler.post { clipboard.setPrimaryClip(clip) }
-        }
-    }
-
-    /** Old image clips pile up in cacheDir otherwise — keep only the latest. */
-    private fun pruneImageCache(keep: String) {
-        try {
-            cacheDir.listFiles { f -> f.isFile && f.name.startsWith("clip.") && f.name != keep }
-                ?.forEach { runCatching { it.delete() } }
-        } catch (_: Exception) {
-        }
-    }
-
-    /** A phone copy happened. If it's not one we just wrote to the clipboard,
-     *  push it to the PC. Runs on the main thread (listener requirement). */
-    private fun onPhoneClipChanged() {
-        if (!running) return
-        val clip = clipboard.primaryClip
-        if (clip == null) {
-            // Background copy on Android 15+: primaryClip is null here, but
-            // our poll loop picks it up via Shizuku seconds later.
-            return
-        }
-        try {
-            val desc = clip.description
-            if (desc != null && desc.hasMimeType("image/png")) {
-                val uri = clip.getItemAt(0).uri ?: return
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: return
-                val h = sha1(bytes)
-                if (h == lastPhoneHash) return // our own write from the poll
-                lastPhoneHash = h
-                Api.postAsync { Api.postImage(base, bytes) }
-            } else {
-                val text = clip.getItemAt(0).coerceToText(this)?.toString() ?: return
-                val h = sha1(text.toByteArray())
-                if (h == lastPhoneHash) return // our own write from the poll
-                lastPhoneHash = h
-                Api.postAsync { Api.postText(base, text) }
-            }
-        } catch (_: Exception) {
-            // ignore clipboard read races
-        }
-    }
-
-    private fun sha1(b: ByteArray): String =
-        MessageDigest.getInstance("SHA-1")
-            .digest(b).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 
     override fun onDestroy() {
-        running = false
-        thread?.interrupt()
-        thread = null
-        prefs.edit().putBoolean("syncing", false).apply()
-        mainHandler.post { clipboard.removePrimaryClipChangedListener(clipListener) }
+        cancelWorker()
+        scope.cancel()
+        if (watching) {
+            try {
+                clipboard.removePrimaryClipChangedListener(listener)
+            } catch (e: RuntimeException) {
+                Log.w("Bombaclip", "Clipboard disconnected (${e.javaClass.simpleName})")
+            }
+        }
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

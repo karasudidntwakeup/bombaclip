@@ -3,3 +3,8 @@ __pycache__/
 local.properties
 android/keystore.properties
 *.log
+.bombaclip_token
+*.jks
+*.keystore
+*.p12
+.env
