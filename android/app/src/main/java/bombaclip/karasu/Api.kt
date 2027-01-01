@@ -16,6 +16,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
+import java.net.Proxy
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -57,6 +58,9 @@ fun InputStream.copyBounded(out: OutputStream, limit: Int = IMAGE_LIMIT, digest:
 
 // One immutable endpoint per operation/session. A connection test cannot change live credentials.
 class Api(val host: String, private val token: String) {
+    private var pc: DiscoveredPc? = null
+    val connectedHost get() = pc?.url ?: host
+
     companion object {
         private val client by lazy {
             OkHttpClient.Builder()
@@ -69,17 +73,29 @@ class Api(val host: String, private val token: String) {
                 .build()
         }
 
+        private val direct by lazy { client.newBuilder().proxy(Proxy.NO_PROXY).build() }
+
         fun saved(prefs: SharedPreferences): Api? {
             val values = prefs.all
             val host = values["host"] as? String ?: return null
-            return if (validHost(host)) Api(host, values["token"] as? String ?: "") else null
+            val token = values["token"] as? String ?: ""
+            if (host.isEmpty() && token.isNotBlank()) return Api(host, token)
+            return if (validHost(host)) Api(host, token) else null
         }
     }
 
     fun sameEndpoint(other: Api?) = host == other?.host && token == other.token
 
-    private fun request(path: String) = Request.Builder().url(host.trimEnd('/') + path).apply {
-        if (token.isNotEmpty()) header("Authorization", "Bearer $token")
+    private fun request(path: String): Request.Builder {
+        if (cancelled || Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
+        if (host.isEmpty()) {
+            require(token.isNotBlank())
+            val target = pc?.takeUnless { it.expired() } ?: Discovery(token).find().also { pc = it }
+            return Request.Builder().url(target.url + path).header("Authorization", target.authorization)
+        }
+        return Request.Builder().url(host.trimEnd('/') + path).apply {
+            if (token.isNotEmpty()) header("Authorization", "Bearer $token")
+        }
     }
 
     // Each Api belongs to a single sequential worker. Cancel the socket too:
@@ -93,7 +109,7 @@ class Api(val host: String, private val token: String) {
     }
 
     private fun <T> execute(request: Request.Builder, read: (Response) -> T): T {
-        val call = client.newCall(request.build())
+        val call = (if (host.isEmpty()) direct else client).newCall(request.build())
         activeCall = call
         try {
             if (cancelled || Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
@@ -101,6 +117,10 @@ class Api(val host: String, private val token: String) {
                 if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
                 return read(it)
             }
+        } catch (e: IOException) {
+            // The next poll discovers again after a lease, network or USB change.
+            pc = null
+            throw e
         } finally {
             activeCall = null
         }

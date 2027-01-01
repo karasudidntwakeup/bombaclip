@@ -45,7 +45,7 @@ class MainActivity : AppCompatActivity() {
     private var checking: Job? = null
     private var observing = false
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "syncing" || key == "offline") render()
+        if (key == "syncing" || key == "offline" || key == "resolvedHost") render()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,7 +90,12 @@ class MainActivity : AppCompatActivity() {
                 ClipboardSyncService.stop(this)
             } else {
                 val host = validatedHost() ?: return@setOnClickListener
-                prefs.edit().putString("host", host).putString("token", tokenInput.text.toString().trim())
+                val token = tokenInput.text.toString().trim()
+                val edit = prefs.edit().remove("resolvedHost")
+                if (host.isEmpty() && token != prefs.getString("token", "")) {
+                    edit.remove("lastHash").remove("syncedHost")
+                }
+                edit.putString("host", host).putString("token", token)
                     .putBoolean("syncing", true).remove("offline").apply()
                 startServiceSafely()
             }
@@ -111,7 +116,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun validatedHost(): String? {
         val host = serverInput.text.toString().trim()
-        if (!validHost(host)) {
+        if (host.isEmpty() && tokenInput.text.isNullOrBlank()) {
+            tokenInput.error = getString(R.string.token_required)
+            return null
+        }
+        if (host.isNotEmpty() && !validHost(host)) {
             serverInput.error = getString(R.string.bad_url)
             return null
         }
@@ -134,7 +143,7 @@ class MainActivity : AppCompatActivity() {
         val api = Api(host, tokenInput.text.toString().trim())
         testApi = api
         test.isEnabled = false
-        setStatus(R.color.status_warn, R.string.testing, host)
+        setStatus(R.color.status_warn, R.string.testing, host.ifEmpty { getString(R.string.finding_pc) })
         testing = lifecycleScope.launch {
             val ok = try {
                 runInterruptible(Dispatchers.IO) { api.poll("") }
@@ -147,21 +156,31 @@ class MainActivity : AppCompatActivity() {
             ensureActive()
             testApi = null
             test.isEnabled = true
-            val result = if (ok) R.string.reachable else R.string.unreachable
+            val result = when {
+                ok -> R.string.reachable
+                host.isEmpty() -> R.string.pc_missing
+                else -> R.string.unreachable
+            }
             if (syncing) render()
-            else setStatus(if (ok) R.color.status_ok else R.color.status_bad, result, host)
+            else setStatus(if (ok) R.color.status_ok else R.color.status_bad, result,
+                api.connectedHost.ifEmpty { getString(R.string.check_network) })
             toast(result)
         }
     }
 
     private fun render() {
-        val host = prefs.getString("host", "").orEmpty().ifEmpty { getString(R.string.enter_address) }
+        val host = prefs.getString("host", "").orEmpty()
+        val resolved = prefs.getString("resolvedHost", "").orEmpty()
         val label = getString(if (syncing) R.string.stop_sync else R.string.start_sync)
         if (startStop.text != label) startStop.text = label
         when {
-            !syncing -> setStatus(R.color.status_idle, R.string.sync_off, host)
-            prefs.getBoolean("offline", false) -> setStatus(R.color.status_warn, R.string.retrying, host)
-            else -> setStatus(R.color.status_ok, R.string.syncing, host)
+            !syncing -> setStatus(R.color.status_idle, R.string.sync_off,
+                host.ifEmpty { getString(R.string.auto_address) })
+            prefs.getBoolean("offline", false) -> setStatus(R.color.status_warn, R.string.retrying,
+                host.ifEmpty { getString(R.string.check_network) })
+            host.isEmpty() && resolved.isEmpty() -> setStatus(R.color.status_warn,
+                R.string.finding_pc, getString(R.string.auto_address))
+            else -> setStatus(R.color.status_ok, R.string.syncing, host.ifEmpty { resolved })
         }
     }
 

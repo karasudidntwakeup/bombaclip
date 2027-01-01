@@ -27,9 +27,14 @@ unexpectedly, stop the installation and keep your existing app.
 - Use a private, trusted network and restrict the PC listener to trusted
   clients. The default listener binds to all interfaces on port 8080.
   Keep this port off the public internet.
-- Configure a unique random token on both devices. An empty server token
-  allows unauthenticated reads and writes. The bundled server sends data
-  over HTTP, so a network observer can read the token and synced content.
+- Configure a unique high-entropy random token on both devices. An empty
+  server token disables discovery and allows unauthenticated manual reads
+  and writes. Automatic mode uses HMAC-SHA256 proofs and short-lived HTTP
+  credentials. The app searches with a fresh nonce and verifies the PC
+  address and port before sending data. Manual mode sends the saved token
+  as a bearer credential. The bundled server uses HTTP, so anyone observing
+  traffic can read synced content and reuse exposed credentials until expiry
+  or revocation. Keep UDP 38080 and the HTTP port on a trusted LAN.
   For encrypted transport, use an HTTPS endpoint you control. The Android
   client trusts both system and user-installed certificate authorities.
 - Grant Shizuku access only if you want background text reads. Notification

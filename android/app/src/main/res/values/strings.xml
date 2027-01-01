@@ -1,15 +1,19 @@
 <resources>
     <string name="app_name">bombaclip</string>
-    <string name="server_hint">http://192.168.1.43:8080</string>
+    <string name="server_hint">Leave blank to find your PC automatically</string>
     <string name="version_footer">bombaclip %1$s</string>
     <string name="subtitle">two-way clipboard sync</string>
     <string name="not_configured">Not configured</string>
-    <string name="enter_address">enter your PC address below</string>
+    <string name="auto_address">Automatic PC discovery</string>
+    <string name="finding_pc">Finding your PC…</string>
+    <string name="pc_missing">No matching PC found</string>
+    <string name="check_network">Check your token and shared Wi-Fi or USB connection</string>
+    <string name="token_required">Enter your PC token for automatic discovery</string>
     <string name="start_sync">Start sync</string>
     <string name="test">Test</string>
     <string name="connection">Connection</string>
-    <string name="server_address">Server address</string>
-    <string name="shared_token">Shared token (optional)</string>
+    <string name="server_address">Server address (optional)</string>
+    <string name="shared_token">Shared token</string>
     <string name="device_setup">Device setup</string>
     <string name="background_sync">Background sync (Shizuku)</string>
     <string name="checking">checking…</string>

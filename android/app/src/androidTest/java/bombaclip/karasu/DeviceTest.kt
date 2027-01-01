@@ -17,6 +17,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.TimeUnit
@@ -25,6 +26,27 @@ import java.util.concurrent.TimeUnit
 class DeviceTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val prefs = context.getSharedPreferences("bombaclip", Context.MODE_PRIVATE)
+
+    @Test fun testAutomaticUsbDiscovery() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("usbDiscovery") == "true")
+        val old = prefs.all
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity {
+                it.findViewById<EditText>(R.id.server).setText("")
+                it.findViewById<EditText>(R.id.token).setText("test-only-shared-key")
+                it.findViewById<Button>(R.id.test).performClick()
+            }
+            waitUntil {
+                var ok = false
+                scenario.onActivity {
+                    ok = it.findViewById<TextView>(R.id.status_headline).text == it.getString(R.string.reachable) &&
+                        it.findViewById<TextView>(R.id.status_sub).text == "http://127.0.0.1:38080"
+                }
+                ok
+            }
+            assertEquals(old, prefs.all)
+        }
+    }
 
     @Test fun invalidServerDoesNotStartAndDraftSurvivesRecreation() {
         check(!prefs.getBoolean("syncing", false))

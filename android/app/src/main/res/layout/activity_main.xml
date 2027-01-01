@@ -105,7 +105,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="1dp"
-                            android:text="@string/enter_address"
+                            android:text="@string/auto_address"
                             android:textColor="?attr/colorOnPrimaryContainer"
                             android:textSize="13sp" />
                     </LinearLayout>
@@ -175,7 +175,8 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
                     android:hint="@string/server_address"
-                    app:placeholderText="@string/server_hint"
+                    app:helperText="@string/server_hint"
+                    app:endIconMode="clear_text"
                     app:boxCornerRadiusBottomEnd="16dp"
                     app:boxCornerRadiusBottomStart="16dp"
                     app:boxCornerRadiusTopEnd="16dp"

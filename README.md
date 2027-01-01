@@ -5,7 +5,8 @@ Copy on one device, paste on the other. PC ⇄ Android, over your LAN.
 [Download the signed Android APK](https://github.com/karasudidntwakeup/bombaclip/releases/latest) · [Verify the APK and review security guidance](SECURITY.md)
 
 **Use a trusted private network.** The bundled PC server uses HTTP. Anyone
-able to observe that traffic can read the token, clipboard and mirrored notifications.
+able to observe that traffic can read clipboard contents, mirrored notifications
+and either a temporary credential (automatic mode) or the shared token (manual mode).
 
 ```
 PC:  wl-copy "hello"         ->  paste on any Android app
@@ -34,7 +35,28 @@ reach it can read and replace your clipboard.
 
 ## Android side
 
-Point the app at `http://<pc-ip>:8080`, paste the token, tap **Start sync**.
+### Automatic connection
+
+Automatic discovery requires Android app version 3.4.0 or later and the
+updated PC server. On earlier versions, enter the URL printed by the server.
+
+Enter the same shared token on the phone.
+Leave **Server address** empty, tap **Test**, then **Start sync** to save
+the settings. If a manual address is already saved, stop sync and clear
+that field first. The app looks up the PC when it connects, renews its
+session automatically and searches again after a connection failure.
+Use a unique random token for each PC.
+
+Automatic Wi-Fi discovery needs a shared IPv4 broadcast network. Allow UDP
+38080 and the server's TCP port (8080 by default) on the trusted LAN.
+Client isolation, separate subnets and VPN policies can prevent discovery.
+For a routed connection, HTTPS proxy or older server, enter the URL manually.
+
+With an authorized Android debugging connection, you can optionally run
+`adb reverse tcp:38080 tcp:8080` on the PC. Adjust the second port for a
+custom server. Automatic mode checks this USB tunnel first. Recreate it
+after reconnecting the cable, or remove it with
+`adb reverse --remove tcp:38080`. The app never enables USB debugging.
 
 ### Background clipboard reads on Android 10–16
 
@@ -109,6 +131,12 @@ start with an empty clipboard on Android 9+ and add `-e clipboard true`
 after `-w`. To verify the background read too, approve Shizuku for the debug
 app first and include `-e shizuku true`. The round trip writes temporary
 text and an image and clears its test clip at the end.
+
+Run `python3 -m unittest -v test_discovery` from the repository root to
+check the desktop discovery and session protocol. The optional Android
+test flag `-e usbDiscovery true` expects a separate loopback test server
+configured with the fixture key in `DeviceTest.kt`, forwarded to phone port
+38080. Keep that test key separate from your real server.
 
 ## Security
 

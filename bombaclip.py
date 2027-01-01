@@ -16,15 +16,80 @@ import hashlib
 import hmac
 import json as _jsonlib
 import os
+import re
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-POLL_MS = 1500
+DISCOVERY_PORT = 38080
+SESSION_SECONDS = 90
 MAX_BODY = 256 * 1024 * 1024  # reject clipboard writes larger than this
+
+
+def _mac(token, message):
+    return hmac.digest(token.encode(), message.encode("ascii"), "sha256").hex()
+
+
+def discovery_reply(probe, token, address, port):
+    """Only respond to paired clients. Bind the proof to the resolved endpoint."""
+    match = re.fullmatch(r"bc1 find ([a-f0-9]{32}) ([a-f0-9]{64})", probe)
+    if not token or not match:
+        return None
+    nonce, proof = match.groups()
+    if not hmac.compare_digest(proof, _mac(token, f"bc1 find {nonce}")):
+        return None
+    reply = f"bc1 here {nonce} {address} {port} {int(time.time())}"
+    return f"{reply} {_mac(token, reply)}".encode("ascii")
+
+
+def valid_session(header, token):
+    # Use a distinct MAC domain so neither discovery message is a credential.
+    match = re.fullmatch(r"Bombaclip ([a-f0-9]{32} [0-9]{10}) ([a-f0-9]{64})", header)
+    if not token or not match:
+        return False
+    session, proof = match.groups()
+    age = int(time.time()) - int(session.split()[1])
+    return 0 <= age < SESSION_SECONDS and hmac.compare_digest(
+        proof, _mac(token, f"bc1 session {session}"))
+
+
+def start_discovery(server, token):
+    host, port = server.server_address
+    if not token or host.startswith("127."):
+        return
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("", DISCOVERY_PORT))
+    except OSError as exc:
+        sock.close()
+        print(f"Automatic discovery unavailable: {exc}", file=sys.stderr)
+        return
+
+    def listen():
+        with sock:
+            while True:
+                data, peer = sock.recvfrom(256)
+                try:
+                    if not data.startswith(b"bc1 find "):
+                        continue
+                    # Ask the kernel which local address reaches this phone.
+                    # Re-evaluate on every probe, including after a DHCP change.
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                        route.connect(peer)
+                        address = route.getsockname()[0]
+                    if host not in ("0.0.0.0", address):
+                        continue
+                    reply = discovery_reply(data.decode("ascii"), token, address, port)
+                    if reply:
+                        sock.sendto(reply, peer)
+                except (OSError, UnicodeDecodeError):
+                    continue
+
+    threading.Thread(target=listen, name="discovery", daemon=True).start()
 
 # ------------------------------------------------------------ clipboard
 
@@ -119,6 +184,8 @@ def make_handler(cb, log_requests=False, token="", notify_cmd=("notify-send",)):
             if not token:
                 return True
             got = self.headers.get("Authorization", "")
+            if got.startswith("Bombaclip "):
+                return valid_session(got, token)
             return got.startswith("Bearer ") and hmac.compare_digest(
                 got[7:].encode("utf-8"), token.encode("utf-8"))
 
@@ -136,6 +203,14 @@ def make_handler(cb, log_requests=False, token="", notify_cmd=("notify-send",)):
             self.wfile.write(body)
 
         def do_GET(self):
+            # Optional adb reverse tcp:38080 tcp:<server port>. Never advertise
+            # a loopback endpoint to remote clients.
+            if self.path == "/discover" and self.client_address[0] == "127.0.0.1":
+                reply = discovery_reply(self.headers.get("X-Bombaclip", ""), token,
+                                        "127.0.0.1", DISCOVERY_PORT)
+                if reply:
+                    return self._send(200, reply, "text/plain")
+                return self._send(401, b"")
             if not self._authed():
                 return self._send(401, b"unauthorized", "text/plain")
             p = self.path.split("?")[0]
@@ -321,9 +396,13 @@ def main():
     server = ThreadingHTTPServer(
         (args.host, args.port),
         make_handler(cb, args.log, args.token, args.notify.split()))
+    start_discovery(server, args.token)
     ip = lan_ip()
     print(f"bombaclip: http://{ip}:{args.port}")
-    print("phone app: set this URL, tap Start. This page is just a view.")
+    if args.token:
+        print("phone app: leave the address blank and enter your shared token.")
+    else:
+        print("phone app: enter this URL manually. Automatic discovery needs a token.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -9,6 +9,8 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.file.Files
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 class ApiTest {
     private val server = MockWebServer()
@@ -16,6 +18,30 @@ class ApiTest {
     private val api = Api(host, "live")
 
     @After fun close() = server.shutdown()
+
+    @Test fun discoveryRejectsForgedRedirectedAndReplayedReplies() {
+        val token = "test-only-shared-key"
+        val lookup = Discovery(token)
+        val nonce = lookup.probe.split(' ')[2]
+        assertFalse(lookup.probe.contains(token))
+        fun sign(value: String): String = Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(token.toByteArray(), "HmacSHA256"))
+            doFinal(value.toByteArray()).hex()
+        }
+        val body = "bc1 here $nonce 10.0.0.2 8090 2000000000"
+        val reply = body + " " + sign(body)
+        val pc = checkNotNull(lookup.verify(reply, "10.0.0.2"))
+        assertEquals("http://10.0.0.2:8090", pc.url)
+        assertEquals("Bombaclip $nonce 2000000000 " + sign("bc1 session $nonce 2000000000"), pc.authorization)
+        assertNull(lookup.verify(reply.replace(" 8090 ", " 8091 "), "10.0.0.2"))
+        assertNull(lookup.verify(reply, "10.0.0.3"))
+        assertNull(Discovery(token).verify(reply, "10.0.0.2"))
+        assertNull(lookup.verify("invalid", "10.0.0.2"))
+    }
+
+    @Test fun automaticModeRequiresAToken() {
+        assertThrows(IllegalArgumentException::class.java) { Api("", "").poll("") }
+    }
 
     @Test fun validatesServerAddress() {
         for (invalid in listOf("", "http", "http://", "https://:9", "file:///test", "http://a:0",

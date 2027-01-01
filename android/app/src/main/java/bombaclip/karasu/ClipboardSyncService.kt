@@ -66,7 +66,7 @@ class ClipboardSyncService : Service() {
             )
             val notification = NotificationCompat.Builder(this, "sync")
                 .setContentTitle(getString(R.string.launcher_name))
-                .setContentText(getString(R.string.sync_target, api.host))
+                .setContentText(getString(R.string.sync_target, api.host.ifEmpty { getString(R.string.auto_address) }))
                 .setSmallIcon(R.drawable.ic_sync)
                 .setOngoing(true)
                 .setContentIntent(PendingIntent.getActivity(this, 0,
@@ -87,6 +87,7 @@ class ClipboardSyncService : Service() {
             return shutdown()
         }
         cancelWorker()
+        prefs.edit().remove("resolvedHost").apply()
         endpoint = api
         changes.tryReceive()
         worker = scope.launch { Session(api).run() }
@@ -131,6 +132,10 @@ class ClipboardSyncService : Service() {
                     }
                     upload()
                     if (revision == before) poll(before)
+                    if (api.host.isEmpty() && api.connectedHost.isNotEmpty() &&
+                        api.connectedHost != prefs.getString("resolvedHost", "")) {
+                        prefs.edit().putString("resolvedHost", api.connectedHost).apply()
+                    }
                     if (failures != 0 || prefs.getBoolean("offline", false)) {
                         prefs.edit().remove("offline").apply()
                     }
